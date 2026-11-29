@@ -27,7 +27,8 @@ enum class Errc {
   /// output carrying a unary operator, an output whose strides address one
   /// element twice, an execute overload that does not match the plan, or a
   /// workspace less than 256-byte aligned for a plan that keeps a reduced
-  /// input in it.
+  /// input in it. Also a contraction asked to autotune with a fixed kernel
+  /// rank or with cuTENSOR's plan cache off.
   UnsupportedPattern,
   /// An operand or scalar representation is unsupported. Scalar narrowing and
   /// discarding an imaginary part for real computation do not raise this error.

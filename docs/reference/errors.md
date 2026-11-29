@@ -50,6 +50,8 @@ run:
 - an `execute` overload that does not match the plan;
 - a workspace under 256-byte alignment for a plan that keeps a reduced input
   in it.
+- a contraction asked to [autotune](configuration.md#autotuning) with a
+  fixed `kernel_rank`, or with cuTENSOR's plan cache turned off.
 
 ## Assertions
 

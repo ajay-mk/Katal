@@ -40,8 +40,36 @@ MSVC). These flags are private and never reach a consumer of `Katal::katal`.
 | `algo` | `Default` | cuTENSOR's algorithm choice: `Default`, `DefaultPatient`, `Gett`, `Tgett` or `Ttgt` |
 | `kernel_rank` | unset | pick the n-th best kernel by cuTENSOR's model, `0` being its first choice |
 | `jit` | `false` | let cuTENSOR compile a kernel for this exact problem; costs seconds at plan time, Ampere and newer |
+| `autotune` | `0` | time up to this many of cuTENSOR's candidate kernels, one per execution, and keep the fastest; contractions only, see [autotuning](#autotuning) |
 
 A call that takes `std::optional<PlanOptions>` uses the context's
 `plan_options` when it is left empty. `make_plan` takes a plain
 `PlanOptions`, defaulting to `PlanOptions{}`, and does not inherit the
 context's policy.
+
+## Autotuning
+
+cuTENSOR picks a contraction kernel from its own performance model. With
+`autotune` set to `n`, a plan instead runs one of cuTENSOR's candidate kernels
+on each of its first `n` executions, timing each, and from execution `n + 1`
+on runs the fastest. The search happens where the plan is executed, so a
+hoisted `Plan` and one from `cached_plan` or `einsum` both tune, and set once
+on the context's `plan_options` it covers every contraction.
+
+cuTENSOR keeps the timings in its own plan cache, which is why tuning needs
+`plan_cache_capacity` above `0`, and why plans that share a problem also share
+its tuning. Give the cache room for every contraction being tuned: one that is
+evicted starts over.
+
+Tuning costs something while it runs:
+
+- the candidates can be slower than cuTENSOR's first choice;
+- each execution during tuning creates a new cuTENSOR plan;
+- a tuning plan's `workspace_size` is cuTENSOR's estimate, which covers every
+  candidate and may exceed what the winner needs;
+- results are not bitwise reproducible across candidates.
+
+`autotune` cannot be combined with `kernel_rank`, which fixes the kernel;
+asking for both, or for tuning with cuTENSOR's plan cache off, throws
+`Errc::UnsupportedPattern` at plan time.
+

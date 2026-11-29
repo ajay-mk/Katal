@@ -33,7 +33,8 @@ no scratch allocation.
 
 Planning options are printed by name, as in `algo=Gett precision=Tf32`.
 `compute=output` means the accumulation type follows the output (F32 for an
-F16 or BF16 output), and `kernel_rank=-1` leaves the kernel rank unspecified.
+F16 or BF16 output), `kernel_rank=-1` leaves the kernel rank unspecified,
+and `autotune=0` means no autotuning.
 
 ## Limits
 

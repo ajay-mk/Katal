@@ -69,7 +69,10 @@ std::string plan_key(std::string_view equation, PlanOptions options,
   // Only the two- and three-operand einsums contract; every other form
   // ignores the precision, so it must not split the cache. A tensor-core mode
   // replaces the compute type, which then must not split it either.
-  if (op != -1 || tensors.size() < 3) options.precision = Precision::Native;
+  if (op != -1 || tensors.size() < 3) {
+    options.precision = Precision::Native;
+    options.autotune = 0;
+  }
   if (options.precision != Precision::Native) options.compute.reset();
   const int32_t compute =
       options.compute ? static_cast<int32_t>(*options.compute) : -1;
@@ -85,6 +88,7 @@ std::string plan_key(std::string_view equation, PlanOptions options,
   append(key, &workspace, sizeof(workspace));
   append(key, &rank, sizeof(rank));
   append(key, &jit, sizeof(jit));
+  append(key, &options.autotune, sizeof(options.autotune));
   for (const ConstTensorRef* t : tensors) append_tensor(key, *t);
   return key;
 }

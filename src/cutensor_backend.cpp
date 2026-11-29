@@ -1,10 +1,15 @@
+#include <algorithm>
+#include <atomic>
 #include <cstdint>
+#include <limits>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "backend.hpp"
 #include "cuda_status.hpp"
@@ -93,8 +98,11 @@ cutensorOperator_t to_cutensor(UnaryOp op) {
 
 class CutensorKernel final : public Kernel {
  public:
+  /// `tuning_cache` says whether cuTENSOR's plan cache is on, without which
+  /// autotuning has nowhere to keep its timings.
   CutensorKernel(cutensorHandle_t handle, int device,
-                 const Operation& operation, const PlanOptions& options)
+                 const Operation& operation, const PlanOptions& options,
+                 bool tuning_cache)
       : CutensorKernel(handle, device, operation.equation) {
     const Operand& a = operation.inputs.at(0);
     const Operand& d = operation.output;
@@ -181,7 +189,7 @@ class CutensorKernel final : public Kernel {
     }
     kind_ = operation.kind;
     read_scalar_type();
-    select_kernel(options);
+    select_kernel(options, tuning_cache);
   }
 
   ~CutensorKernel() override {
@@ -189,6 +197,7 @@ class CutensorKernel final : public Kernel {
     // and the caller may have another device current by now.
     util::ScopedDevice on_device(device_);
     if (plan_ != nullptr) cutensorDestroyPlan(plan_);
+    for (cutensorPlan_t retired : retired_) cutensorDestroyPlan(retired);
     if (pref_ != nullptr) cutensorDestroyPlanPreference(pref_);
     if (op_ != nullptr) cutensorDestroyOperationDescriptor(op_);
     if (desc_d_ != nullptr) cutensorDestroyTensorDescriptor(desc_d_);
@@ -204,10 +213,12 @@ class CutensorKernel final : public Kernel {
   void run(std::span<const Scalar> scalars, std::span<const void* const> inputs,
            const void* c, void* d, Workspace workspace,
            StreamRef stream) const override {
-    // Stack objects, so this path still allocates nothing.
+    // Stack objects, so this path allocates nothing once any autotuning is
+    // over.
     const util::ScalarBytes alpha_bytes(scalars[0], scalar_type_);
+    const cutensorPlan_t plan = current_plan();
     if (kind_ == OpKind::Permutation) {
-      KATAL_CHECK(cutensorPermute(handle_, plan_, alpha_bytes.data(), inputs[0],
+      KATAL_CHECK(cutensorPermute(handle_, plan, alpha_bytes.data(), inputs[0],
                                   d, stream.get()),
                   equation_);
       return;
@@ -218,7 +229,7 @@ class CutensorKernel final : public Kernel {
         if (trinary_) {
 #if CUTENSOR_VERSION >= 20200
           KATAL_CHECK(cutensorContractTrinary(
-                          handle_, plan_, alpha_bytes.data(), inputs[0],
+                          handle_, plan, alpha_bytes.data(), inputs[0],
                           inputs[1], inputs[2], beta_bytes.data(), c, d,
                           workspace.ptr, workspace.size, stream.get()),
                       equation_);
@@ -226,24 +237,24 @@ class CutensorKernel final : public Kernel {
           return;
         }
         KATAL_CHECK(
-            cutensorContract(handle_, plan_, alpha_bytes.data(), inputs[0],
+            cutensorContract(handle_, plan, alpha_bytes.data(), inputs[0],
                              inputs[1], beta_bytes.data(), c, d, workspace.ptr,
                              workspace.size, stream.get()),
             equation_);
         return;
       case OpKind::Reduction:
-        KATAL_CHECK(cutensorReduce(handle_, plan_, alpha_bytes.data(),
-                                   inputs[0], beta_bytes.data(), c, d,
-                                   workspace.ptr, workspace.size, stream.get()),
+        KATAL_CHECK(cutensorReduce(handle_, plan, alpha_bytes.data(), inputs[0],
+                                   beta_bytes.data(), c, d, workspace.ptr,
+                                   workspace.size, stream.get()),
                     equation_);
         return;
       case OpKind::Elementwise: {
         const util::ScalarBytes gamma_bytes(scalars[2], scalar_type_);
-        KATAL_CHECK(cutensorElementwiseTrinaryExecute(
-                        handle_, plan_, alpha_bytes.data(), inputs[0],
-                        beta_bytes.data(), inputs[1], gamma_bytes.data(), c, d,
-                        stream.get()),
-                    equation_);
+        KATAL_CHECK(
+            cutensorElementwiseTrinaryExecute(
+                handle_, plan, alpha_bytes.data(), inputs[0], beta_bytes.data(),
+                inputs[1], gamma_bytes.data(), c, d, stream.get()),
+            equation_);
         return;
       }
       case OpKind::Permutation:
@@ -278,13 +289,66 @@ class CutensorKernel final : public Kernel {
     const util::ScalarBytes probe(1.0, scalar_type_);
   }
 
+  /// The plan this execution runs. While autotuning, every execution after
+  /// the first asks cuTENSOR for a new plan, which in incremental mode is its
+  /// next candidate and, once all have been timed, the fastest; cuTENSOR
+  /// times each candidate as it runs. Replaced plans are kept until the kernel
+  /// is destroyed, since another thread may still be enqueueing with one.
+  /// Once tuning is over this is one atomic load.
+  cutensorPlan_t current_plan() const {
+    if (retunes_left_.load(std::memory_order_acquire) == 0) return plan_;
+    const std::lock_guard<std::mutex> lock(tune_mutex_);
+    if (!ran_) {
+      ran_ = true;
+      return plan_;
+    }
+    const std::uint32_t left = retunes_left_.load(std::memory_order_relaxed);
+    if (left == 0) return plan_;
+    cutensorPlan_t next = nullptr;
+    KATAL_CHECK(cutensorCreatePlan(handle_, &next, op_, pref_, tuning_limit_),
+                equation_);
+    try {
+      retired_.push_back(plan_);
+    } catch (...) {
+      cutensorDestroyPlan(next);
+      throw;
+    }
+    plan_ = next;
+    retunes_left_.store(left - 1, std::memory_order_release);
+    return plan_;
+  }
+
   /// Plan preference, workspace estimate and kernel selection.
-  void select_kernel(const PlanOptions& options) {
+  void select_kernel(const PlanOptions& options, bool tuning_cache) {
     KATAL_CHECK(
         cutensorCreatePlanPreference(
             handle_, &pref_, util::to_cutensor(options.algo),
             options.jit ? CUTENSOR_JIT_MODE_DEFAULT : CUTENSOR_JIT_MODE_NONE),
         equation_);
+
+    const bool tune = options.autotune != 0 && kind_ == OpKind::Contraction;
+    if (tune) {
+      if (options.kernel_rank)
+        throw Error(Errc::UnsupportedPattern, equation_,
+                    "autotune cannot be combined with kernel_rank, which "
+                    "fixes the kernel");
+      if (!tuning_cache)
+        throw Error(Errc::UnsupportedPattern, equation_,
+                    "autotune needs cuTENSOR's plan cache, but "
+                    "plan_cache_capacity is 0");
+      const cutensorAutotuneMode_t mode = CUTENSOR_AUTOTUNE_MODE_INCREMENTAL;
+      KATAL_CHECK(cutensorPlanPreferenceSetAttribute(
+                      handle_, pref_, CUTENSOR_PLAN_PREFERENCE_AUTOTUNE_MODE,
+                      &mode, sizeof(mode)),
+                  equation_);
+      const auto count = static_cast<int32_t>(std::min<uint32_t>(
+          options.autotune, std::numeric_limits<int32_t>::max()));
+      KATAL_CHECK(
+          cutensorPlanPreferenceSetAttribute(
+              handle_, pref_, CUTENSOR_PLAN_PREFERENCE_INCREMENTAL_COUNT,
+              &count, sizeof(count)),
+          equation_);
+    }
 
     if (options.kernel_rank) {
       const int32_t rank = *options.kernel_rank;
@@ -310,6 +374,15 @@ class CutensorKernel final : public Kernel {
                     handle_, plan_, CUTENSOR_PLAN_REQUIRED_WORKSPACE,
                     &workspace_size_, sizeof(workspace_size_)),
                 equation_);
+
+    // Each candidate may need a different amount, up to the limit planning
+    // was given, and the caller sizes its workspace once.
+    if (tune) {
+      tuning_limit_ = limit;
+      workspace_size_ = limit;
+      retired_.reserve(std::min<uint32_t>(options.autotune, 64));
+      retunes_left_.store(options.autotune, std::memory_order_release);
+    }
   }
 
   cutensorHandle_t handle_ = nullptr;
@@ -325,8 +398,17 @@ class CutensorKernel final : public Kernel {
   cutensorTensorDescriptor_t desc_d_ = nullptr;
   cutensorOperationDescriptor_t op_ = nullptr;
   cutensorPlanPreference_t pref_ = nullptr;
-  cutensorPlan_t plan_ = nullptr;
+  /// Replaced only while autotuning, under tune_mutex_.
+  mutable cutensorPlan_t plan_ = nullptr;
   uint64_t workspace_size_ = 0;
+  /// Autotuning state: the plans still to be asked for, whether the first
+  /// execution has happened, the plans replaced so far and the workspace
+  /// each new plan may use. retunes_left_ is 0 for a plan that does not tune.
+  mutable std::atomic<std::uint32_t> retunes_left_{0};
+  mutable std::mutex tune_mutex_;
+  mutable bool ran_ = false;
+  mutable std::vector<cutensorPlan_t> retired_;
+  uint64_t tuning_limit_ = 0;
   Dtype scalar_type_ = Dtype::F64;
 };
 
@@ -352,6 +434,7 @@ class CutensorBackend final : public Backend {
                          &minor, cudaDevAttrComputeCapabilityMinor, device_),
                      "");
     compute_capability_ = major * 10 + minor;
+    tuning_cache_ = config.plan_cache_capacity != 0;
     handle_ = guard.release();
   }
 
@@ -392,13 +475,14 @@ class CutensorBackend final : public Backend {
                       std::to_string(compute_capability_ / 10) + "." +
                       std::to_string(compute_capability_ % 10));
     return std::make_unique<CutensorKernel>(handle_, device_, operation,
-                                            options);
+                                            options, tuning_cache_);
   }
 
  private:
   cutensorHandle_t handle_ = nullptr;
   int device_ = 0;
   int compute_capability_ = 0;
+  bool tuning_cache_ = true;
 };
 
 }  // namespace

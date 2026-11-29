@@ -94,6 +94,17 @@ struct PlanOptions {
   /// Costs seconds at plan time.
   bool jit = false;
 
+  /// Times up to this many of cuTENSOR's candidate kernels, one per execution
+  /// of the plan, then keeps the fastest; 0, the default, trusts cuTENSOR's
+  /// model. Contractions only; other operations ignore it. cuTENSOR keeps the
+  /// timings in its own plan cache, so `Config::plan_cache_capacity` must not
+  /// be 0 and should hold every contraction being tuned, and plans that share a
+  /// problem share its tuning. While tuning, a plan reports the workspace
+  /// cuTENSOR estimated, which may exceed what its winner needs, and results
+  /// are not bitwise reproducible across candidates. Cannot be combined with
+  /// `kernel_rank`, which fixes the kernel.
+  uint32_t autotune = 0;
+
   /// Replaces `compute` with a tensor-core mode when not Native, for
   /// contractions only; reductions, permutations and elementwise operations
   /// ignore it, so it is safe as the Context's default. Opt in per call or
