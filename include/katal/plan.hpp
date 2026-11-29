@@ -5,8 +5,10 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <katal/context.hpp>
 #include <katal/equation.hpp>
@@ -136,6 +138,25 @@ class Plan {
                Scalar beta, const void* d, void* e, Workspace workspace,
                StreamRef stream = {}) const;
 
+  /// Any contraction, with one input pointer per operand: the form a plan
+  /// from the path form of `make_plan` takes, which may have any number of
+  /// inputs. Computes `d = alpha * <equation over inputs> + beta * c` as the
+  /// two-operand form does. Throws `Errc::UnsupportedPattern` if this plan is
+  /// not a contraction or `inputs` holds the wrong number of pointers.
+  ///
+  /// A path plan keeps its intermediates in the workspace and throws
+  /// `Errc::UnsupportedPattern` unless `workspace.ptr` is 256-byte aligned
+  /// when there are any. `c` and `d` may be the same pointer; no input may
+  /// overlap `d`.
+  void execute(Scalar alpha, std::span<const void* const> inputs, Scalar beta,
+               const void* c, void* d, Workspace workspace,
+               StreamRef stream = {}) const;
+
+  /// How many times `execute` runs the plan's chain of contractions: more
+  /// than 1 only for a path plan whose intermediates were sliced to fit a
+  /// memory limit, and 1 for every other plan.
+  std::uint64_t passes() const;
+
   /// The one-operand form, for a permutation, a reduction or a copy. Throws
   /// if this plan was built from two operands. A plan from
   /// `make_permutation_plan` computes `d = alpha * a`, ignores `c`, and
@@ -170,6 +191,9 @@ class Plan {
                         const ConstTensorRef&, PlanOptions);
   friend Plan make_plan(const Context&, const Equation&, const ConstTensorRef&,
                         const ConstTensorRef&, PlanOptions);
+  friend Plan make_plan(const Context&, const Equation&,
+                        std::span<const ConstTensorRef>, const ConstTensorRef&,
+                        std::span<const PathPair>, PlanOptions);
   friend Plan make_plan(const Context&, const Equation&, BinaryOp,
                         const ConstTensorRef&, const ConstTensorRef&,
                         const ConstTensorRef&, PlanOptions);
@@ -208,6 +232,25 @@ Plan make_plan(const Context& context, const Equation& equation,
                const ConstTensorRef& a, const ConstTensorRef& b,
                const ConstTensorRef& c, const ConstTensorRef& e,
                PlanOptions options = {});
+
+/// The path form, `d = alpha * <equation over inputs> + beta * c`, for any
+/// number of inputs, contracted pairwise along `path`:
+/// `"ijcd,klcd,ka,lb->ijab"` with path `{{0, 1}, {1, 2}, {0, 1}}` builds
+/// `"ijcd,klcd->ijkl"`, then contracts it with `lb` and the result with `ka`.
+/// `path` is in opt_einsum's format, as a caller such as SeQuant already chose
+/// it; an empty path contracts left to right. Katal does not search for a path.
+///
+/// Each step is a two-operand plan, and the intermediates between them live
+/// in the workspace, where those that are never needed at once share bytes.
+/// When `Config::memory_limit` or `options.workspace_limit` is set, the
+/// intermediates are sliced to fit the smaller of the two; see
+/// `Config::memory_limit`. Throws as each step's two-operand plan would,
+/// naming the step, and `Errc::WorkspaceTooSmall` when no slicing fits.
+/// Unlike the three-operand form, three inputs here are two steps, not one
+/// kernel.
+Plan make_plan(const Context& context, const Equation& equation,
+               std::span<const ConstTensorRef> inputs, const ConstTensorRef& d,
+               std::span<const PathPair> path = {}, PlanOptions options = {});
 
 /// The one-operand form. Permutation, reduction and copy all go through
 /// cuTENSOR's reduction, its only unary entry point that accepts beta.
@@ -254,6 +297,13 @@ std::shared_ptr<const Plan> cached_plan(
 std::shared_ptr<const Plan> cached_plan(
     const Context& context, std::string_view equation, const ConstTensorRef& a,
     const ConstTensorRef& b, const ConstTensorRef& c, const ConstTensorRef& e,
+    std::optional<PlanOptions> options = {});
+
+/// The path form. The path is part of the key.
+std::shared_ptr<const Plan> cached_plan(
+    const Context& context, std::string_view equation,
+    std::span<const ConstTensorRef> inputs, const ConstTensorRef& d,
+    std::span<const PathPair> path = {},
     std::optional<PlanOptions> options = {});
 
 /// The one-operand form.
@@ -310,6 +360,26 @@ void einsum(std::string_view equation, Scalar alpha, const ConstTensorRef& a,
                                          stream);
   plan->execute(alpha, a.data, b.data, c.data, beta, e.data, e.data,
                 scratch.get(), stream);
+}
+
+/// The path form: `d = alpha * <equation over inputs> + beta * d` for any
+/// number of inputs, contracted pairwise along `path`, as in
+/// `einsum("ijcd,klcd,ka,lb->ijab", 1.0, inputs, 0.0, d, path)`. See the path
+/// form of `make_plan`, including how `Config::memory_limit` slices it.
+template <WorkspaceAllocator A = CudaAsyncAllocator>
+void einsum(std::string_view equation, Scalar alpha,
+            std::span<const ConstTensorRef> inputs, Scalar beta,
+            const TensorRef& d, std::span<const PathPair> path = {},
+            std::optional<PlanOptions> options = {}, StreamRef stream = {},
+            const Context& context = default_context(), A allocator = {}) {
+  const std::shared_ptr<const Plan> plan =
+      cached_plan(context, equation, inputs, d, path, options);
+  std::vector<const void*> pointers;
+  pointers.reserve(inputs.size());
+  for (const ConstTensorRef& t : inputs) pointers.push_back(t.data);
+  const util::ScopedWorkspace<A> scratch(allocator, plan->workspace_size(),
+                                         stream);
+  plan->execute(alpha, pointers, beta, d.data, d.data, scratch.get(), stream);
 }
 
 /// The one-operand form: a permutation, a reduction, or a copy.

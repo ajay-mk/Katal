@@ -4,7 +4,8 @@
 // products are checked against reference_einsum in test_gpu.cpp; this covers
 // what that reference cannot compute: other reductions, elementwise
 // operators, permutations and unary operators, in every tested type, and
-// three-operand contractions, which cuTENSOR runs as one trinary kernel.
+// three-operand contractions, which cuTENSOR runs as one trinary kernel, and
+// contractions along a path, sliced or not.
 
 #include <complex>
 #include <cstddef>
@@ -287,5 +288,36 @@ TEMPLATE_TEST_CASE(
         throw;
       SKIP("cuTENSOR older than 2.2 has no trinary contraction");
     }
+  }
+}
+
+TEMPLATE_TEST_CASE("cuTENSOR and the CPU backend agree along a path",
+                   "[cpu_backend][gpu][path]", float, double,
+                   std::complex<float>, std::complex<double>) {
+  if (!have_gpu()) SKIP("no CUDA device");
+  using T = TestType;
+  // A coupled-cluster ladder term, whole and then sliced: unsliced it keeps
+  // "ijkl" and "ijla" in the workspace at once, 6^4 and 6^3 x 11 elements,
+  // which an 8 KiB limit cannot hold in any tested type, so some labels are
+  // looped over in passes; 11 leaves a short last chunk along a virtual
+  // label.
+  const std::vector<PathPair> path{{0, 1}, {1, 2}, {0, 1}};
+  for (const std::uint64_t limit : {std::uint64_t{0}, std::uint64_t{8192}}) {
+    CAPTURE(limit);
+    PlanOptions options;
+    options.workspace_limit = limit;
+    compare<T>({{{6, 6, 11, 11}}, {{6, 6, 11, 11}}, {{6, 11}}, {{6, 11}}},
+               {6, 6, 11, 11},
+               [&](const Context& context, auto allocator,
+                   const std::vector<ConstTensorRef>& in, const TensorRef& d) {
+                 const auto plan = cached_plan(context, "ijcd,klcd,ka,lb->ijab",
+                                               in, d, path, options);
+                 if (limit != 0) {
+                   CHECK(plan->workspace_size() <= limit);
+                   CHECK(plan->passes() > 1);
+                 }
+                 einsum("ijcd,klcd,ka,lb->ijab", T(1.5), in, T(-0.5), d, path,
+                        options, {}, context, allocator);
+               });
   }
 }

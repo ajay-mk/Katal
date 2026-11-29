@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <complex>
 #include <cstddef>
 #include <cstdint>
@@ -15,6 +16,7 @@
 #include "backend.hpp"
 #include "context_impl.hpp"
 #include "log.hpp"
+#include "path.hpp"
 
 #include <katal/assert.hpp>
 #include <katal/plan.hpp>
@@ -53,10 +55,12 @@ void append_tensor(std::string& key, const ConstTensorRef& t) {
 /// reduction, which the tensor count tells apart too; and `permutation_key`
 /// for a permutation.
 constexpr int32_t permutation_key = 1000;
+/// For a plan along a contraction path, whose path the key then carries.
+constexpr int32_t path_key = 1001;
 
-std::string plan_key(std::string_view equation, PlanOptions options,
-                     std::initializer_list<const ConstTensorRef*> tensors,
-                     int32_t op = -1) {
+std::string plan_key_of(std::string_view equation, PlanOptions options,
+                        std::span<const ConstTensorRef* const> tensors,
+                        int32_t op, std::span<const PathPair> path = {}) {
   // Built on every einsum call, hit or miss, so reserve rather than let the
   // appends reallocate several times. ponytail: a fixed guess, enough for
   // three dense tensors at the default maximum rank; strided or more tensors
@@ -66,10 +70,11 @@ std::string plan_key(std::string_view equation, PlanOptions options,
   key.append(equation);
   key.push_back('\0');
   append(key, &op, sizeof(op));
-  // Only the two- and three-operand einsums contract; every other form
-  // ignores the precision, so it must not split the cache. A tensor-core mode
-  // replaces the compute type, which then must not split it either.
-  if (op != -1 || tensors.size() < 3) options.precision = Precision::Native;
+  // Only the einsums contract; every other form ignores the precision, so it
+  // must not split the cache. A tensor-core mode replaces the compute type,
+  // which then must not split it either.
+  const bool contraction = (op == -1 && tensors.size() >= 3) || op == path_key;
+  if (!contraction) options.precision = Precision::Native;
   if (options.precision != Precision::Native) options.compute.reset();
   const int32_t compute =
       options.compute ? static_cast<int32_t>(*options.compute) : -1;
@@ -86,7 +91,32 @@ std::string plan_key(std::string_view equation, PlanOptions options,
   append(key, &rank, sizeof(rank));
   append(key, &jit, sizeof(jit));
   for (const ConstTensorRef* t : tensors) append_tensor(key, *t);
+  if (op == path_key) {
+    const auto steps = static_cast<std::uint64_t>(path.size());
+    append(key, &steps, sizeof(steps));
+    for (const auto& [x, y] : path) {
+      const std::array<std::uint64_t, 2> pair{x, y};
+      append(key, pair.data(), sizeof(pair));
+    }
+  }
   return key;
+}
+
+std::string plan_key(std::string_view equation, PlanOptions options,
+                     std::initializer_list<const ConstTensorRef*> tensors,
+                     int32_t op = -1) {
+  return plan_key_of(equation, options,
+                     std::span(tensors.begin(), tensors.size()), op);
+}
+
+/// `options` with `workspace_limit` lowered to the context's memory limit,
+/// which no call can raise.
+PlanOptions within_limit(const Context& context, PlanOptions options) {
+  const std::uint64_t ceiling = context.impl().config().memory_limit;
+  if (ceiling != 0 &&
+      (options.workspace_limit == 0 || options.workspace_limit > ceiling))
+    options.workspace_limit = ceiling;
+  return options;
 }
 
 /// A label's byte value is already a unique, operand-independent mode id.
@@ -197,6 +227,16 @@ std::uint64_t round_up(std::uint64_t bytes) {
          scratch_alignment;
 }
 
+/// The largest power of two, up to scratch_alignment, dividing a byte offset:
+/// how aligned a pointer stays when moved by any multiple of it.
+std::uint32_t offset_alignment(std::int64_t bytes) {
+  if (bytes == 0) return scratch_alignment;
+  // A negative offset has the same trailing zeros in two's complement.
+  const int bits = std::countr_zero(static_cast<std::uint64_t>(bytes));
+  return bits >= 8 ? static_cast<std::uint32_t>(scratch_alignment)
+                   : std::uint32_t{1} << bits;
+}
+
 }  // namespace
 
 /// The frontend of a plan: everything about an equation that does not depend
@@ -241,6 +281,12 @@ class Plan::Impl {
                        classification.reduced_c},
                       e, options);
   }
+
+  /// The path form: a chain of two-operand plans, sliced to fit
+  /// `options.workspace_limit` when that is set.
+  Impl(const Context& context, const Equation& equation,
+       std::span<const ConstTensorRef> inputs, const ConstTensorRef& d,
+       std::span<const PathPair> path, const PlanOptions& options);
 
   /// The one-operand form: a permutation, a reduction or a copy.
   Impl(const Context& context, const Equation& equation,
@@ -327,8 +373,14 @@ class Plan::Impl {
   /// one-operand form.
   backend::OpKind kind() const noexcept { return kind_; }
 
-  /// Inputs to a contraction, two or three; zero for every other kind.
+  /// Inputs to a contraction: two or three, or any number along a path;
+  /// zero for every other kind.
   std::size_t n_inputs() const noexcept { return n_inputs_; }
+
+  /// Whether this plan is a chain of steps along a path.
+  bool is_path() const noexcept { return chain_ != nullptr; }
+
+  std::uint64_t passes() const noexcept;
 
   /// Runs a two- or three-operand contraction, `d = alpha * <inputs> + beta *
   /// c`. `added` and `result` name c and d in diagnostics, since the
@@ -337,6 +389,8 @@ class Plan::Impl {
                 const void* c, void* d, const char* added, const char* result,
                 Workspace workspace, StreamRef stream) const {
     KATAL_ASSERT(in.size() == n_inputs_, "contract: wrong number of inputs");
+    if (chain_ != nullptr)
+      return run_chain(alpha, in, beta, c, d, added, result, workspace, stream);
     backend_->check_device(equation_, "plan");
     constexpr std::array<const char*, 3> names{"a", "b", "c"};
     for (std::size_t k = 0; k < in.size(); ++k)
@@ -676,6 +730,20 @@ class Plan::Impl {
             " bytes but this plan needs " + std::to_string(workspace_size()));
   }
 
+  /// The steps of a path plan and how it slices them; see the path
+  /// constructor.
+  struct Chain;
+
+  void build_chain(Chain& chain, const Context& context,
+                   const Equation& equation,
+                   std::span<const ConstTensorRef> inputs,
+                   const ConstTensorRef& d, const detail::SlicedPath& sliced,
+                   const PlanOptions& step_options) const;
+
+  void run_chain(Scalar alpha, std::span<const void* const> in, Scalar beta,
+                 const void* c, void* d, const char* added, const char* result,
+                 Workspace workspace, StreamRef stream) const;
+
   /// One input summed into scratch before the contraction runs.
   struct Prereduction {
     /// Empty inputs when the operand needs no prereduction.
@@ -697,8 +765,15 @@ class Plan::Impl {
   std::array<std::uint32_t, 3> input_alignment_{};
   /// Planned alignment of the output, which the tensor added in shares.
   std::uint32_t output_alignment_ = 0;
-  /// Inputs to a contraction: two or three.
+  /// Inputs to a contraction: two or three, or any number along a path.
   std::size_t n_inputs_ = 0;
+  /// Deletes a Chain where it is complete, so that the constructors here
+  /// need not see its definition.
+  struct ChainDelete {
+    void operator()(Chain* chain) const noexcept;
+  };
+  /// Set only for a path plan, which runs these steps instead of `kernel_`.
+  std::unique_ptr<Chain, ChainDelete> chain_;
   std::string equation_;
   backend::OpKind kind_ = backend::OpKind::Contraction;
   /// The elementwise operator; unused by the other forms.
@@ -710,11 +785,395 @@ class Plan::Impl {
   ByteSpan span_d_;
 };
 
+struct Plan::Impl::Chain {
+  /// One sliced label, as the passes walk it.
+  struct Slice {
+    std::int64_t chunk = 0;
+    std::int64_t count = 0;
+    std::int64_t remainder = 0;
+    /// Summed by the einsum, so each of its passes adds into the result
+    /// rather than writing a block of its own.
+    bool summed = false;
+  };
+
+  struct Step {
+    /// Operand ids, as in detail::PathStep: inputs first, then the
+    /// intermediates in the order the steps produce them.
+    std::size_t a = 0, b = 0;
+    /// Where the intermediate this step writes starts in the workspace.
+    std::uint64_t offset = 0;
+    /// Slices whose short last chunk changes this step's shapes.
+    unsigned varies = 0;
+    /// One plan per combination of full and short chunks among the slices
+    /// in `varies`, indexed by that bit mask; the other entries are empty.
+    std::vector<std::unique_ptr<Plan::Impl>> plans;
+  };
+
+  std::vector<Slice> slices;
+  std::vector<Step> steps;
+  std::uint64_t passes = 1;
+  /// Per input, then for the output: the bytes one value along each slice's
+  /// label moves the pointer, zero where the tensor lacks the label.
+  std::vector<std::array<std::int64_t, detail::max_sliced_labels>> input_step;
+  std::array<std::int64_t, detail::max_sliced_labels> output_step{};
+  /// Planned alignment of each input's own pointer.
+  std::vector<std::uint32_t> input_alignment;
+  /// Bytes the intermediates take at the start of the workspace, rounded up
+  /// so that the steps' own scratch after them stays aligned.
+  std::uint64_t intermediates = 0;
+};
+
+void Plan::Impl::ChainDelete::operator()(Chain* chain) const noexcept {
+  delete chain;
+}
+
+std::uint64_t Plan::Impl::passes() const noexcept {
+  return chain_ != nullptr ? chain_->passes : 1;
+}
+
+namespace {
+
+/// Explicit strides, in elements and in the order the equation writes the
+/// modes, for a tensor that may have given none.
+Extents written_strides(const ConstTensorRef& t, std::string_view equation) {
+  if (t.stride.empty()) return dense_strides(t.extent, t.layout, equation);
+  if (t.stride.size() != t.extent.size())
+    throw Error(Errc::RankMismatch, equation,
+                "a tensor has " + std::to_string(t.extent.size()) +
+                    " extents but " + std::to_string(t.stride.size()) +
+                    " strides");
+  Extents s;
+  for (const std::int64_t x : t.stride) s.push_back(x);
+  return s;
+}
+
+/// A tensor with fewer values along some of its labels: same strides, shorter
+/// extents. Owns the arrays its TensorRef points into.
+struct View {
+  std::vector<std::int64_t> extent;
+  std::vector<std::int64_t> stride;
+  ConstTensorRef ref;
+};
+
+}  // namespace
+
+Plan::Impl::Impl(const Context& context, const Equation& equation,
+                 std::span<const ConstTensorRef> inputs,
+                 const ConstTensorRef& d, std::span<const PathPair> path,
+                 const PlanOptions& options)
+    : Impl(context, equation) {
+  const std::size_t n = equation.n_operands();
+  if (inputs.size() != n)
+    throw Error(Errc::RankMismatch, equation_,
+                "the equation has " + std::to_string(n) + " operand(s) but " +
+                    std::to_string(inputs.size()) + " tensors were given");
+  if (n < 2)
+    throw Error(Errc::UnsupportedPattern, equation_,
+                "a contraction path needs two or more operands; use the "
+                "one-operand form");
+
+  // An empty path contracts left to right: the first two inputs, then that
+  // intermediate, appended last, with each next input in turn.
+  std::vector<PathPair> left_to_right;
+  if (path.empty()) {
+    for (std::size_t k = 0; k + 1 < n; ++k)
+      left_to_right.emplace_back(0, k == 0 ? 1 : n - k - 1);
+    path = left_to_right;
+  }
+
+  std::vector<std::span<const std::int64_t>> extents;
+  extents.reserve(n);
+  for (const ConstTensorRef& t : inputs) extents.push_back(t.extent);
+  // Lowering at full size checks the extents, the path and every step, and
+  // names the step at fault, before any slicing.
+  const detail::LabelExtents full = detail::label_extents(equation, extents);
+  detail::SlicedPath sliced;
+  sliced.path = detail::lower_path_at(equation, full, path, d.type);
+  sliced.multiply_adds = sliced.path.multiply_adds;
+
+  // The output is shaped by the labels, so check it against them here: a
+  // sliced view of it is built from the label extents, not its own.
+  const util::Index& result = equation.result();
+  if (d.extent.size() != result.rank())
+    throw Error(Errc::RankMismatch, equation_,
+                "the result \"" + std::string(result) + "\" has " +
+                    std::to_string(result.rank()) + " labels but the output " +
+                    std::to_string(d.extent.size()) + " extents");
+  for (std::size_t p = 0; p < result.rank(); ++p)
+    if (d.extent[p] != full[static_cast<unsigned char>(result[p])])
+      throw Error(
+          Errc::ExtentMismatch, equation_,
+          "label \"" + std::string(1, result[p]) + "\" has extent " +
+              std::to_string(full[static_cast<unsigned char>(result[p])]) +
+              " in the inputs and " + std::to_string(d.extent[p]) +
+              " in the output");
+
+  const std::uint64_t limit = options.workspace_limit;
+  // Intermediates no larger than this, rounded down so that rounding them up
+  // to the steps' scratch cannot pass the limit.
+  std::uint64_t target = limit / scratch_alignment * scratch_alignment;
+  std::optional<Error> step_error;
+  for (;;) {
+    if (limit != 0) {
+      try {
+        sliced = detail::slice_path(equation, extents, path, d.type, target);
+      } catch (const Error& e) {
+        // Retrying for the steps' sake ran out of room: their refusal is
+        // the more useful one.
+        if (step_error && e.code() == Errc::WorkspaceTooSmall)
+          throw *step_error;
+        throw;
+      }
+    }
+    std::unique_ptr<Chain, ChainDelete> chain(new Chain);
+    chain->intermediates = round_up(sliced.path.workspace);
+    PlanOptions step_options = options;
+    // Each step's scratch follows the intermediates. A limit of zero means
+    // none, so an exhausted budget asks for one byte, which only a kernel
+    // needing no scratch fits.
+    if (limit != 0)
+      step_options.workspace_limit = std::max<std::uint64_t>(
+          limit - std::min(limit, chain->intermediates), 1);
+    try {
+      build_chain(*chain, context, equation, inputs, d, sliced, step_options);
+      std::uint64_t scratch = 0;
+      for (const Chain::Step& step : chain->steps)
+        for (const auto& plan : step.plans)
+          if (plan != nullptr)
+            scratch = std::max(scratch, plan->workspace_size());
+      workspace_size_ = chain->intermediates + scratch;
+      if (limit != 0 && workspace_size_ > limit)
+        throw Error(Errc::WorkspaceTooSmall, equation_,
+                    "the steps need " + std::to_string(workspace_size_) +
+                        " bytes of workspace but the limit is " +
+                        std::to_string(limit));
+    } catch (const Error& e) {
+      if (limit == 0 || e.code() != Errc::WorkspaceTooSmall ||
+          chain->intermediates == 0)
+        throw;
+      // Shrink the intermediates by at least one alignment unit, which
+      // leaves the steps that much more scratch.
+      step_error = e;
+      target = chain->intermediates - scratch_alignment;
+      continue;
+    }
+    chain_ = std::move(chain);
+    break;
+  }
+
+  kind_ = backend::OpKind::Contraction;
+  n_inputs_ = n;
+  output_alignment_ = d.alignment;
+}
+
+void Plan::Impl::build_chain(Chain& chain, const Context& context,
+                             const Equation& equation,
+                             std::span<const ConstTensorRef> inputs,
+                             const ConstTensorRef& d,
+                             const detail::SlicedPath& sliced,
+                             const PlanOptions& step_options) const {
+  const std::size_t n = equation.n_operands();
+  const std::vector<detail::Slice>& slices = sliced.slices;
+  KATAL_ASSERT(slices.size() <= detail::max_sliced_labels,
+               "build_chain: too many sliced labels");
+  chain.passes = sliced.passes;
+  for (const detail::Slice& s : slices)
+    chain.slices.push_back({s.chunk, s.count, s.remainder(),
+                            !equation.result().contains(s.label)});
+
+  // How far one value along each sliced label moves a tensor's pointer.
+  const auto steps_of = [&](const util::Index& labels,
+                            const ConstTensorRef& t) {
+    const Extents stride = written_strides(t, equation_);
+    const auto bytes = static_cast<std::int64_t>(util::size_of(t.type));
+    std::array<std::int64_t, detail::max_sliced_labels> step{};
+    for (std::size_t s = 0; s < slices.size(); ++s)
+      for (std::size_t p = 0; p < labels.rank(); ++p)
+        if (labels[p] == slices[s].label) step[s] += stride[p] * bytes;
+    return step;
+  };
+  // A view's pointer moves by multiples of each slice's chunk, so it is
+  // planned for the alignment those moves keep.
+  const auto view_alignment =
+      [&](std::uint32_t base,
+          const std::array<std::int64_t, detail::max_sliced_labels>& step) {
+        std::uint32_t a = base;
+        for (std::size_t s = 0; s < slices.size(); ++s)
+          if (step[s] != 0)
+            a = std::min(a, offset_alignment(slices[s].chunk * step[s]));
+        return a;
+      };
+  for (std::size_t i = 0; i < n; ++i) {
+    chain.input_step.push_back(steps_of(equation.operand(i), inputs[i]));
+    chain.input_alignment.push_back(inputs[i].alignment);
+  }
+  chain.output_step = steps_of(equation.result(), d);
+
+  std::vector<std::span<const std::int64_t>> extents;
+  for (const ConstTensorRef& t : inputs) extents.push_back(t.extent);
+  const detail::LabelExtents full = detail::label_extents(equation, extents);
+  // A label's extent in one combination of full and short chunks.
+  const auto extent_of = [&](util::Label label, unsigned mask) {
+    for (std::size_t s = 0; s < slices.size(); ++s)
+      if (slices[s].label == label)
+        return (mask >> s & 1U) != 0 ? slices[s].remainder() : slices[s].chunk;
+    return full[static_cast<unsigned char>(label)];
+  };
+  const auto view = [&](const util::Index& labels, const ConstTensorRef& t,
+                        std::uint32_t alignment, unsigned mask) {
+    View v;
+    const Extents stride = written_strides(t, equation_);
+    for (std::size_t p = 0; p < labels.rank(); ++p) {
+      v.extent.push_back(extent_of(labels[p], mask));
+      v.stride.push_back(stride[p]);
+    }
+    v.ref = t;
+    v.ref.data = nullptr;
+    v.ref.extent = v.extent;
+    v.ref.stride = v.stride;
+    v.ref.alignment = alignment;
+    return v;
+  };
+  const std::size_t last = sliced.path.steps.size() - 1;
+  const auto labels_of = [&](std::size_t id) -> const util::Index& {
+    return id < n ? equation.operand(id) : sliced.path.steps[id - n].labels;
+  };
+  // An intermediate: dense, in the workspace, in the result's type.
+  const auto intermediate = [&](const util::Index& labels, unsigned mask) {
+    View v;
+    for (const util::Label l : labels) v.extent.push_back(extent_of(l, mask));
+    v.ref.type = d.type;
+    v.ref.extent = v.extent;
+    v.ref.alignment = static_cast<std::uint32_t>(scratch_alignment);
+    return v;
+  };
+
+  for (std::size_t k = 0; k <= last; ++k) {
+    const detail::PathStep& path_step = sliced.path.steps[k];
+    Chain::Step step;
+    step.a = path_step.a;
+    step.b = path_step.b;
+    step.offset = path_step.offset;
+    for (std::size_t s = 0; s < slices.size(); ++s) {
+      const bool here = labels_of(step.a).contains(slices[s].label) ||
+                        labels_of(step.b).contains(slices[s].label);
+      if (here && slices[s].remainder() != slices[s].chunk)
+        step.varies |= 1U << s;
+    }
+    step.plans.resize(std::size_t{1} << slices.size());
+    const Equation step_equation = Equation::parse(path_step.equation);
+    for (unsigned mask = 0; mask < step.plans.size(); ++mask) {
+      if ((mask & step.varies) != mask) continue;
+      const auto operand = [&](std::size_t id) {
+        return id < n ? view(equation.operand(id), inputs[id],
+                             view_alignment(inputs[id].alignment,
+                                            chain.input_step[id]),
+                             mask)
+                      : intermediate(labels_of(id), mask);
+      };
+      const View a = operand(step.a);
+      const View b = operand(step.b);
+      const View out =
+          k == last ? view(equation.result(), d,
+                           view_alignment(d.alignment, chain.output_step), mask)
+                    : intermediate(path_step.labels, mask);
+      step.plans[mask] = std::make_unique<Plan::Impl>(
+          context, step_equation, a.ref, b.ref, out.ref, step_options);
+    }
+    chain.steps.push_back(std::move(step));
+  }
+}
+
+void Plan::Impl::run_chain(Scalar alpha, std::span<const void* const> in,
+                           Scalar beta, const void* c, void* d,
+                           const char* added, const char* result,
+                           Workspace workspace, StreamRef stream) const {
+  const Chain& chain = *chain_;
+  backend_->check_device(equation_, "plan");
+  for (std::size_t i = 0; i < in.size(); ++i)
+    KATAL_ENFORCE(alignment_of(in[i]) >= chain.input_alignment[i],
+                  Errc::UnsupportedPattern, equation_,
+                  "input pointer " + std::to_string(i) + " is aligned to " +
+                      std::to_string(alignment_of(in[i])) +
+                      " bytes but this plan was built for " +
+                      std::to_string(chain.input_alignment[i]));
+  check_alignment(added, c, output_alignment_);
+  check_alignment(result, d, output_alignment_);
+  check_workspace(workspace);
+  KATAL_ENFORCE(chain.intermediates == 0 ||
+                    alignment_of(workspace.ptr) >= scratch_alignment,
+                Errc::UnsupportedPattern, equation_,
+                "the workspace is aligned to " +
+                    std::to_string(alignment_of(workspace.ptr)) +
+                    " bytes but this plan keeps intermediates in it and "
+                    "needs " +
+                    std::to_string(scratch_alignment));
+
+  auto* base = static_cast<std::byte*>(workspace.ptr);
+  const Workspace scratch{base + chain.intermediates,
+                          workspace.size - chain.intermediates};
+  const std::size_t n = in.size();
+  const std::size_t last = chain.steps.size() - 1;
+  std::array<std::int64_t, detail::max_sliced_labels> index{};
+  const auto shift =
+      [&](const std::array<std::int64_t, detail::max_sliced_labels>& step) {
+        std::int64_t bytes = 0;
+        for (std::size_t s = 0; s < chain.slices.size(); ++s)
+          bytes += index[s] * chain.slices[s].chunk * step[s];
+        return bytes;
+      };
+
+  for (std::uint64_t pass = 0; pass < chain.passes; ++pass) {
+    unsigned mask = 0;
+    // The first pass to reach a block of the result scales what was there
+    // by beta; the others add to it.
+    bool first = true;
+    for (std::size_t s = 0; s < chain.slices.size(); ++s) {
+      const Chain::Slice& slice = chain.slices[s];
+      if (index[s] == slice.count - 1 && slice.remainder != slice.chunk)
+        mask |= 1U << s;
+      if (slice.summed && index[s] != 0) first = false;
+    }
+    const std::int64_t d_shift = shift(chain.output_step);
+    void* d_block = static_cast<std::byte*>(d) + d_shift;
+    const void* c_block = d_block;
+    if (first)
+      c_block =
+          c == nullptr ? nullptr : static_cast<const std::byte*>(c) + d_shift;
+    const Scalar beta_block = first ? beta : Scalar(1.0);
+
+    for (std::size_t k = 0; k <= last; ++k) {
+      const Chain::Step& step = chain.steps[k];
+      const Plan::Impl& plan = *step.plans[mask & step.varies];
+      const auto pointer = [&](std::size_t id) -> const void* {
+        if (id < n)
+          return static_cast<const std::byte*>(in[id]) +
+                 shift(chain.input_step[id]);
+        return base + chain.steps[id - n].offset;
+      };
+      const std::array<const void*, 2> pair{pointer(step.a), pointer(step.b)};
+      if (k == last) {
+        plan.contract(alpha, pair, beta_block, c_block, d_block, added, result,
+                      scratch, stream);
+      } else {
+        void* out = base + step.offset;
+        plan.contract(1.0, pair, 0.0, out, out, "c", "d", scratch, stream);
+      }
+    }
+
+    for (std::size_t s = 0; s < chain.slices.size(); ++s) {
+      if (++index[s] < chain.slices[s].count) break;
+      index[s] = 0;
+    }
+  }
+}
+
 namespace {
 
 std::string form_name(const Plan::Impl& plan) {
   switch (plan.kind()) {
     case backend::OpKind::Contraction:
+      if (plan.is_path() && plan.n_inputs() > 3) return "path";
       return plan.n_inputs() == 3 ? "three-operand" : "two-operand";
     case backend::OpKind::Reduction:
       return "one-operand";
@@ -758,8 +1217,9 @@ Plan logged(Build build, [[maybe_unused]] const Context& context,
     for (const Named& t : tensors)
       out << ' ' << t.name << '=' << util::log_tensor(t.tensor);
     out << ' ' << util::log_options(options)
-        << " workspace_bytes=" << plan.workspace_size()
-        << " host_plan_us=" << elapsed;
+        << " workspace_bytes=" << plan.workspace_size();
+    if (plan.passes() > 1) out << " passes=" << plan.passes();
+    out << " host_plan_us=" << elapsed;
   });
 #endif
   return plan;
@@ -794,6 +1254,7 @@ const Plan::Impl& Plan::impl() const {
 }
 
 uint64_t Plan::workspace_size() const { return impl().workspace_size(); }
+std::uint64_t Plan::passes() const { return impl().passes(); }
 std::string_view Plan::equation() const { return impl().equation(); }
 
 void Plan::execute(Scalar alpha, const void* a, const void* b, Scalar beta,
@@ -822,6 +1283,22 @@ void Plan::execute(Scalar alpha, const void* a, const void* b, const void* c,
   plan.contract(alpha, inputs, beta, d, e, "d", "e", workspace, stream);
 }
 
+void Plan::execute(Scalar alpha, std::span<const void* const> inputs,
+                   Scalar beta, const void* c, void* d, Workspace workspace,
+                   StreamRef stream) const {
+  const Impl& plan = impl();
+  KATAL_ENFORCE(plan.kind() == backend::OpKind::Contraction,
+                Errc::UnsupportedPattern, plan.equation(),
+                "this plan is not a contraction; use the " + form_name(plan) +
+                    " execute");
+  KATAL_ENFORCE(inputs.size() == plan.n_inputs(), Errc::UnsupportedPattern,
+                plan.equation(),
+                "this plan contracts " + std::to_string(plan.n_inputs()) +
+                    " inputs but " + std::to_string(inputs.size()) +
+                    " pointers were given");
+  plan.contract(alpha, inputs, beta, c, d, "c", "d", workspace, stream);
+}
+
 void Plan::execute(Scalar alpha, const void* a, Scalar beta, const void* c,
                    void* d, Workspace workspace, StreamRef stream) const {
   const Impl& plan = impl();
@@ -848,6 +1325,7 @@ void Plan::execute(Scalar alpha, const void* a, Scalar beta, const void* b,
 Plan make_plan(const Context& context, const Equation& equation,
                const ConstTensorRef& a, const ConstTensorRef& b,
                const ConstTensorRef& d, PlanOptions options) {
+  options = within_limit(context, options);
   return logged(
       [&] {
         return Plan(
@@ -861,6 +1339,7 @@ Plan make_plan(const Context& context, const Equation& equation,
                const ConstTensorRef& a, const ConstTensorRef& b,
                const ConstTensorRef& c, const ConstTensorRef& e,
                PlanOptions options) {
+  options = within_limit(context, options);
   return logged(
       [&] {
         return Plan(std::make_unique<Plan::Impl>(context, equation, a, b, c, e,
@@ -873,6 +1352,7 @@ Plan make_plan(const Context& context, const Equation& equation,
 Plan make_plan(const Context& context, const Equation& equation,
                const ConstTensorRef& a, const ConstTensorRef& d,
                PlanOptions options) {
+  options = within_limit(context, options);
   return logged(
       [&] {
         return Plan(
@@ -884,6 +1364,7 @@ Plan make_plan(const Context& context, const Equation& equation,
 Plan make_plan(const Context& context, const Equation& equation, BinaryOp op,
                const ConstTensorRef& a, const ConstTensorRef& b,
                const ConstTensorRef& d, PlanOptions options) {
+  options = within_limit(context, options);
   return logged(
       [&] {
         return Plan(std::make_unique<Plan::Impl>(context, equation, op, a, b, d,
@@ -896,6 +1377,7 @@ Plan make_plan(const Context& context, const Equation& equation, BinaryOp op,
 Plan make_plan(const Context& context, const Equation& equation,
                BinaryOp reduce, const ConstTensorRef& a,
                const ConstTensorRef& d, PlanOptions options) {
+  options = within_limit(context, options);
   return logged(
       [&] {
         return Plan(std::make_unique<Plan::Impl>(context, equation, reduce, a,
@@ -907,12 +1389,44 @@ Plan make_plan(const Context& context, const Equation& equation,
 Plan make_permutation_plan(const Context& context, const Equation& equation,
                            const ConstTensorRef& a, const ConstTensorRef& d,
                            PlanOptions options) {
+  options = within_limit(context, options);
   return logged(
       [&] {
         return Plan(std::make_unique<Plan::Impl>(
             context, equation, Plan::Impl::PermutationTag{}, a, d, options));
       },
       context, equation, "permutation", {}, {{"a", a}, {"output", d}}, options);
+}
+
+Plan make_plan(const Context& context, const Equation& equation,
+               std::span<const ConstTensorRef> inputs, const ConstTensorRef& d,
+               std::span<const PathPair> path, PlanOptions options) {
+  options = within_limit(context, options);
+  return logged(
+      [&] {
+        return Plan(std::make_unique<Plan::Impl>(context, equation, inputs, d,
+                                                 path, options));
+      },
+      context, equation, "path", {}, {{"output", d}}, options);
+}
+
+std::shared_ptr<const Plan> cached_plan(const Context& context,
+                                        std::string_view equation,
+                                        std::span<const ConstTensorRef> inputs,
+                                        const ConstTensorRef& d,
+                                        std::span<const PathPair> path,
+                                        std::optional<PlanOptions> options) {
+  const PlanOptions resolved =
+      options.value_or(context.impl().config().plan_options);
+  std::vector<const ConstTensorRef*> tensors;
+  tensors.reserve(inputs.size() + 1);
+  for (const ConstTensorRef& t : inputs) tensors.push_back(&t);
+  tensors.push_back(&d);
+  return context.impl().cached(
+      plan_key_of(equation, resolved, tensors, path_key, path), [&] {
+        return make_plan(context, Equation::parse(equation), inputs, d, path,
+                         resolved);
+      });
 }
 
 std::shared_ptr<const Plan> cached_plan(const Context& context,
