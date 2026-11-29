@@ -26,6 +26,8 @@ cache event.
 
 `plan.created` records the equation, tensor shapes, data types, strides,
 alignment, planning options, required workspace bytes, and `host_plan_us`.
+A [path plan](equations.md#contraction-paths) is logged with the `path` tag
+and only its output, and one sliced to fit a memory limit adds `passes=`.
 That time covers construction in `make_plan`, not equation parsing, cache
 lookup, logging output or GPU execution, and no GPU synchronization is added.
 Empty strides mean the tensor's dense layout, and a workspace of zero needs

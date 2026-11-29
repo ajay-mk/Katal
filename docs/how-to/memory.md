@@ -126,3 +126,31 @@ katal::einsum("ij,jk->ik", 1.0, a, b, 0.0, d, {}, stream,
 For a [hoisted plan](hoist-a-plan.md), allocate `plan.workspace_size()`
 bytes yourself, wrap them in a `katal::Workspace`, and pass that to
 `execute`.
+
+## Cap the workspace with a memory limit
+
+A contraction of several tensors along a
+[path](../reference/equations.md#contraction-paths) keeps its intermediates
+in the workspace, and for a large term they can outgrow everything else. To
+put a ceiling on every plan a context builds, set `memory_limit` when you
+create it:
+
+```cpp
+katal::Config config;
+config.memory_limit = std::uint64_t{2} << 30;  // 2 GiB of workspace at most
+katal::initialize(config);
+```
+
+Plans then never ask for more than that:
+
+- A path plan whose intermediates do not fit slices them, running its steps
+  once per slice. It uses more time instead of more memory; check
+  `plan.passes()` to see whether a plan was sliced.
+- Every other plan picks kernels that fit, as with
+  `PlanOptions::workspace_limit`.
+- No call can raise the limit. A call's own `workspace_limit` can only lower
+  it for that call.
+- Planning throws `WorkspaceTooSmall` when nothing fits.
+
+The limit counts the workspace only. Your tensors are not counted, so leave
+room for them when you choose it.
