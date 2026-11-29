@@ -16,6 +16,7 @@
 #include "cuda_status.hpp"
 #include "cutensor_status.hpp"
 #include "cutensor_types.hpp"
+#include "log.hpp"
 #include <enumstr.hpp>
 
 namespace katal::backend {
@@ -448,8 +449,14 @@ class CutensorBackend final : public Backend {
   ~CutensorBackend() override {
     if (handle_ == nullptr) return;
     util::ScopedDevice on_device(device_);
-    if (!plan_cache_file_.empty())
-      cutensorHandleWritePlanCacheToFile(handle_, plan_cache_file_.c_str());
+    if (!plan_cache_file_.empty()) {
+      const cutensorStatus_t status =
+          cutensorHandleWritePlanCacheToFile(handle_, plan_cache_file_.c_str());
+      if (status != CUTENSOR_STATUS_SUCCESS)
+        KATAL_LOG("plan_cache.write_failed file="
+                  << util::log_quote(plan_cache_file_)
+                  << " status=" << cutensorGetErrorString(status));
+    }
     cutensorDestroy(handle_);
   }
 

@@ -40,16 +40,6 @@ struct Config {
   /// negative value leaves it, and 0 turns the cache off.
   int32_t plan_cache_capacity = 256;
 
-  /// A file to keep cuTENSOR's plan cache in across runs, so that kernels
-  /// chosen by `PlanOptions::autotune` need tuning only once. Read when the
-  /// Context is constructed if it exists, and written when the Context is
-  /// destroyed, which for the default context means `finalize`. A file from
-  /// another cuTENSOR, CUDA or GPU is ignored and later overwritten; one with
-  /// more entries than `plan_cache_capacity` throws `Errc::CutensorError`.
-  /// Writing is best-effort, since it happens in a destructor. Empty, the
-  /// default, keeps the cache in memory only, and so does a capacity of 0.
-  std::string plan_cache_file;
-
   /// How cached_plan and einsum plan through this context, unless a call
   /// overrides it. Setting a policy here rather than at each call site is what
   /// keeps the one-shot `einsum` usable while still being tunable.
@@ -76,6 +66,16 @@ struct Config {
   /// available to `cudaMalloc`. Unset leaves the pool as it is. Constructing
   /// the Context throws `Errc::CudaError` if the device has no default pool.
   std::optional<std::uint64_t> async_pool_release_threshold;
+
+  /// A file to keep cuTENSOR's plan cache in across runs, so that kernels
+  /// chosen by `PlanOptions::autotune` need tuning only once. Read when the
+  /// Context is constructed if it exists, and written when the Context is
+  /// destroyed, which for the default context means `finalize`. A file from
+  /// another cuTENSOR, CUDA or GPU is ignored and later overwritten; one with
+  /// more entries than `plan_cache_capacity` throws `Errc::CutensorError`.
+  /// Writing is best-effort, since it happens in a destructor. Empty, the
+  /// default, keeps the cache in memory only, and so does a capacity of 0.
+  std::string plan_cache_file;
 };
 
 /// Owns a backend, cuTENSOR by default, and the plan cache. Move-only;
