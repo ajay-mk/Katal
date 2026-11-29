@@ -1,12 +1,14 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <memory>
 #include <random>
 #include <span>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "cuda_memory.hpp"
@@ -43,6 +45,12 @@ std::unique_ptr<T, katal::test::DeviceFree> to_device(
                      cudaMemcpyHostToDevice) == cudaSuccess);
   return owned;
 }
+
+struct StreamDestroy {
+  void operator()(cudaStream_t stream) const noexcept {
+    cudaStreamDestroy(stream);
+  }
+};
 
 constexpr std::array<std::int64_t, 4> ea{8, 8, 16, 16}, eb{8, 8, 16, 16},
     ed{8, 8, 8, 8};
@@ -120,28 +128,40 @@ TEST_CASE("threads executing one autotuning plan all get it right", "[gpu]") {
 
   constexpr int threads = 4;
   std::vector<std::vector<double>> results(threads);
+  // Catch2 assertions are not thread-safe, and an exception escaping a
+  // thread terminates the process, so each worker hands its failure back.
+  std::vector<std::exception_ptr> errors(threads);
   std::vector<std::thread> pool;
   for (int t = 0; t < threads; ++t)
     pool.emplace_back([&, t] {
-      cudaStream_t stream = nullptr;
-      if (cudaStreamCreate(&stream) != cudaSuccess) return;
-      double* d = nullptr;
-      if (cudaMalloc(&d, want.size() * sizeof(double)) == cudaSuccess) {
-        const katal::util::ScopedWorkspace<katal::CudaAsyncAllocator> scratch(
-            {}, plan.workspace_size(), stream);
-        for (int run = 0; run < 6; ++run)
-          plan.execute(1.0, da.get(), db.get(), 0.0, d, d, scratch.get(),
-                       stream);
-        results[t].resize(want.size());
-        if (cudaMemcpyAsync(results[t].data(), d, want.size() * sizeof(double),
-                            cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
-            cudaStreamSynchronize(stream) != cudaSuccess)
-          results[t].clear();
-        cudaFree(d);
+      try {
+        cudaStream_t raw = nullptr;
+        if (cudaStreamCreate(&raw) != cudaSuccess) return;
+        const std::unique_ptr<CUstream_st, StreamDestroy> stream(raw);
+        double* raw_d = nullptr;
+        if (cudaMalloc(&raw_d, want.size() * sizeof(double)) != cudaSuccess)
+          return;
+        const std::unique_ptr<double, katal::test::DeviceFree> d(raw_d);
+        std::vector<double> host(want.size());
+        {
+          const katal::util::ScopedWorkspace<katal::CudaAsyncAllocator> scratch(
+              {}, plan.workspace_size(), stream.get());
+          for (int run = 0; run < 6; ++run)
+            plan.execute(1.0, da.get(), db.get(), 0.0, d.get(), d.get(),
+                         scratch.get(), stream.get());
+        }
+        if (cudaMemcpyAsync(host.data(), d.get(), host.size() * sizeof(double),
+                            cudaMemcpyDeviceToHost,
+                            stream.get()) == cudaSuccess &&
+            cudaStreamSynchronize(stream.get()) == cudaSuccess)
+          results[t] = std::move(host);
+      } catch (...) {
+        errors[t] = std::current_exception();
       }
-      cudaStreamDestroy(stream);
     });
   for (std::thread& t : pool) t.join();
+  for (const std::exception_ptr& error : errors)
+    if (error) std::rethrow_exception(error);
   for (const std::vector<double>& d : results) REQUIRE(d == want);
 }
 

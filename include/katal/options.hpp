@@ -94,6 +94,12 @@ struct PlanOptions {
   /// Costs seconds at plan time.
   bool jit = false;
 
+  /// Replaces `compute` with a tensor-core mode when not Native, for
+  /// contractions only; reductions, permutations and elementwise operations
+  /// ignore it, so it is safe as the Context's default. Opt in per call or
+  /// once there.
+  Precision precision = Precision::Native;
+
   /// Times up to this many of cuTENSOR's candidate kernels, one per execution
   /// of the plan, then keeps the fastest; 0, the default, trusts cuTENSOR's
   /// model. Contractions only; other operations ignore it. cuTENSOR keeps the
@@ -104,12 +110,6 @@ struct PlanOptions {
   /// are not bitwise reproducible across candidates. Cannot be combined with
   /// `kernel_rank`, which fixes the kernel.
   uint32_t autotune = 0;
-
-  /// Replaces `compute` with a tensor-core mode when not Native, for
-  /// contractions only; reductions, permutations and elementwise operations
-  /// ignore it, so it is safe as the Context's default. Opt in per call or
-  /// once there.
-  Precision precision = Precision::Native;
 };
 
 }  // namespace katal
