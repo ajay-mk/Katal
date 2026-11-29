@@ -67,6 +67,7 @@ struct Config {
   /// the Context throws `Errc::CudaError` if the device has no default pool.
   std::optional<std::uint64_t> async_pool_release_threshold;
 
+  /// Experimental, like `PlanOptions::autotune`: may change or go away.
   /// A file to keep cuTENSOR's plan cache in across runs, so that kernels
   /// chosen by `PlanOptions::autotune` need tuning only once. Read when the
   /// Context is constructed if it exists, and written when the Context is
