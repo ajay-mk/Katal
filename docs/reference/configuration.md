@@ -81,4 +81,3 @@ Tuning costs something while it runs:
 `autotune` cannot be combined with `kernel_rank`, which fixes the kernel;
 asking for both, or for tuning with cuTENSOR's plan cache off, throws
 `Errc::UnsupportedPattern` at plan time.
-
