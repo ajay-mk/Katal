@@ -100,6 +100,7 @@ struct PlanOptions {
   /// once there.
   Precision precision = Precision::Native;
 
+  /// Experimental: may change or go away, and its benefit is not yet measured.
   /// Times up to this many of cuTENSOR's candidate kernels, one per execution
   /// of the plan, then keeps the fastest; 0, the default, trusts cuTENSOR's
   /// model. Contractions only; other operations ignore it. cuTENSOR keeps the
