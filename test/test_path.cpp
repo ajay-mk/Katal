@@ -237,3 +237,74 @@ TEST_CASE("an intermediate too large to address is refused", "[path]") {
                 {{0, 1}, {0, 1}});
         }) == Errc::ExtentMismatch);
 }
+
+TEST_CASE("a path that fits its limit is not sliced", "[path][slice]") {
+  const Shapes shapes{{3, 3, 5, 5}, {3, 3, 5, 5}, {3, 5}, {3, 5}};
+  const std::vector<PathPair> path{{0, 1}, {1, 2}, {0, 1}};
+  const auto sliced =
+      katal::detail::slice_path(Equation::parse("ijcd,klcd,ka,lb->ijab"),
+                                shapes.spans, path, Dtype::F64, 1 << 20);
+  CHECK(sliced.slices.empty());
+  CHECK(sliced.passes == 1);
+  CHECK(sliced.multiply_adds == sliced.path.multiply_adds);
+}
+
+TEST_CASE("slicing a label every step carries repeats no work",
+          "[path][slice]") {
+  // Along (0, 1) first, "ij,jk->ik" keeps 8 x 8 doubles, 512 bytes, for
+  // "ik,kl->il". Both steps carry i and k, so slicing either fits 256 bytes
+  // without repeating any multiply-add.
+  const Shapes shapes{{8, 2}, {2, 8}, {8, 3}};
+  const std::vector<PathPair> path{{0, 1}, {0, 1}};
+  const auto sliced = katal::detail::slice_path(
+      Equation::parse("ij,jk,kl->il"), shapes.spans, path, Dtype::F64, 256);
+  REQUIRE(!sliced.slices.empty());
+  CHECK(sliced.path.workspace <= 256);
+  CHECK(sliced.multiply_adds == 8.0 * 2 * 8 + 8.0 * 8 * 3);
+  std::uint64_t passes = 1;
+  for (const auto& s : sliced.slices) {
+    CHECK(s.chunk * (s.count - 1) < s.extent);
+    CHECK(s.remainder() > 0);
+    passes *= static_cast<std::uint64_t>(s.count);
+  }
+  CHECK(sliced.passes == passes);
+}
+
+TEST_CASE("slicing picks a label that shrinks the intermediate",
+          "[path][slice]") {
+  // Along (1, 2) first, "jb,bc->jc" keeps 64 x 1 doubles for "aj,jc->ac".
+  // c has extent 1, so only slicing j, which the last step sums, can bring
+  // it under 256 bytes.
+  const Shapes shapes{{2, 64}, {64, 3}, {3, 1}};
+  const std::vector<PathPair> path{{1, 2}, {0, 1}};
+  const auto sliced = katal::detail::slice_path(
+      Equation::parse("aj,jb,bc->ac"), shapes.spans, path, Dtype::F64, 256);
+  REQUIRE(sliced.slices.size() == 1);
+  CHECK(sliced.slices[0].label == 'j');
+  CHECK(sliced.slices[0].chunk * 8 <= 256);
+}
+
+TEST_CASE("slicing that cannot reach the limit throws", "[path][slice]") {
+  const Shapes shapes{{4, 4}, {4, 4}, {4, 4}};
+  const std::vector<PathPair> path{{0, 1}, {0, 1}};
+  // Even one element of the intermediate is 8 bytes.
+  CHECK(thrown_code([&] {
+          (void)katal::detail::slice_path(Equation::parse("ij,jk,kl->il"),
+                                          shapes.spans, path, Dtype::F64, 4);
+        }) == Errc::WorkspaceTooSmall);
+}
+
+TEST_CASE("slicing a label a step lacks repeats that step", "[path][slice]") {
+  // Along (1, 2) first: "bc,cd->bd", then "ab,bd->ad". Two passes along a
+  // run the first step, which lacks a, twice; the second step, which has a,
+  // does half its work in each.
+  const Shapes shapes{{2, 3}, {3, 4}, {4, 5}};
+  const std::vector<PathPair> path{{1, 2}, {0, 1}};
+  const Equation eq = Equation::parse("ab,bc,cd->ad");
+  const Path unsliced = lower_path(eq, shapes.spans, path, Dtype::F64);
+  katal::detail::LabelExtents count{};
+  for (auto& c : count) c = 1;
+  count[static_cast<unsigned char>('a')] = 2;
+  CHECK(katal::detail::sliced_multiply_adds(eq, unsliced, count) ==
+        2 * (3.0 * 4 * 5) + 2.0 * 3 * 5);
+}
