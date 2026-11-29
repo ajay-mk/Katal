@@ -1,8 +1,11 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
+#include <random>
 #include <span>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -179,4 +182,34 @@ TEST_CASE("operations other than contractions ignore autotune", "[gpu]") {
   options.autotune = 4;
   CHECK_NOTHROW(katal::make_plan(context, katal::Equation::parse("ij->ji"), t,
                                  t, options));
+}
+
+TEST_CASE("cuTENSOR's plan cache survives in a file", "[gpu]") {
+  if (!have_gpu()) SKIP("no CUDA device");
+  const auto path =
+      std::filesystem::temp_directory_path() /
+      ("katal-plan-cache-" + std::to_string(std::random_device{}()));
+  std::filesystem::remove(path);
+  const auto ar = katal::make_ref(nullptr, katal::Dtype::F64, ea);
+  const auto br = katal::make_ref(nullptr, katal::Dtype::F64, eb);
+  const auto dr = katal::make_ref(nullptr, katal::Dtype::F64, ed);
+
+  katal::Config config;
+  config.plan_cache_file = path.string();
+  {
+    // A missing file is a first run, not an error.
+    const katal::Context context(config);
+    katal::make_plan(context, katal::Equation::parse(equation), ar, br, dr);
+    katal::make_plan(context, katal::Equation::parse("ijab,cdab->ijcd"), ar, br,
+                     dr);
+  }
+  REQUIRE(std::filesystem::exists(path));
+  CHECK(std::filesystem::file_size(path) > 0);
+
+  CHECK_NOTHROW(katal::Context(config));
+
+  config.plan_cache_capacity = 1;
+  CHECK(thrown_code([&] { katal::Context too_small(config); }) ==
+        katal::Errc::CutensorError);
+  std::filesystem::remove(path);
 }

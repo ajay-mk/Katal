@@ -25,6 +25,7 @@ MSVC). These flags are private and never reach a consumer of `Katal::katal`.
 | --- | --- | --- |
 | `plan_cache_entries` | `4096` | plans Katal keeps by equation and shape; `0` disables the cache, and a full cache evicts the least recently used plan |
 | `plan_cache_capacity` | `256` | entries in cuTENSOR's own kernel-selection cache; `0` disables it and a negative value keeps cuTENSOR's default of 64 |
+| `plan_cache_file` | empty | a file that keeps cuTENSOR's plan cache, and so any [autotuning](#autotuning), across runs |
 | `plan_options` | `{}` | the `PlanOptions` that `einsum`, the other one-shot calls and `cached_plan` use unless a call passes its own |
 
 ## Plan options
@@ -60,6 +61,14 @@ cuTENSOR keeps the timings in its own plan cache, which is why tuning needs
 `plan_cache_capacity` above `0`, and why plans that share a problem also share
 its tuning. Give the cache room for every contraction being tuned: one that is
 evicted starts over.
+
+Tuning is lost with the context unless `plan_cache_file` names a file to keep
+it in. The file is read when the context is built, if it exists, and written
+when the context is destroyed, which for the default context means
+`finalize`; a run that never finalizes never writes it. A later run then
+starts with every tuned contraction already settled. A file written by
+another cuTENSOR, CUDA or GPU is ignored and overwritten, and one holding
+more entries than `plan_cache_capacity` throws `Errc::CutensorError`.
 
 Tuning costs something while it runs:
 

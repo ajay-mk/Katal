@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <filesystem>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -435,6 +436,10 @@ class CutensorBackend final : public Backend {
                      "");
     compute_capability_ = major * 10 + minor;
     tuning_cache_ = config.plan_cache_capacity != 0;
+    if (tuning_cache_ && !config.plan_cache_file.empty()) {
+      plan_cache_file_ = config.plan_cache_file;
+      read_plan_cache();
+    }
     handle_ = guard.release();
   }
 
@@ -443,6 +448,8 @@ class CutensorBackend final : public Backend {
   ~CutensorBackend() override {
     if (handle_ == nullptr) return;
     util::ScopedDevice on_device(device_);
+    if (!plan_cache_file_.empty())
+      cutensorHandleWritePlanCacheToFile(handle_, plan_cache_file_.c_str());
     cutensorDestroy(handle_);
   }
 
@@ -479,9 +486,28 @@ class CutensorBackend final : public Backend {
   }
 
  private:
+  /// A missing file is a first run, and one cuTENSOR calls invalid was
+  /// written by another cuTENSOR, CUDA or GPU: both start from an empty
+  /// cache, which the destructor then writes over the file.
+  void read_plan_cache() {
+    std::error_code error;
+    if (!std::filesystem::exists(plan_cache_file_, error)) return;
+    uint32_t lines = 0;
+    const cutensorStatus_t status = cutensorHandleReadPlanCacheFromFile(
+        handle_, plan_cache_file_.c_str(), &lines);
+    if (status == CUTENSOR_STATUS_INVALID_VALUE) return;
+    if (status == CUTENSOR_STATUS_INSUFFICIENT_WORKSPACE)
+      throw Error(Errc::CutensorError, "",
+                  "the plan cache in " + plan_cache_file_ + " holds " +
+                      std::to_string(lines) +
+                      " entries, more than plan_cache_capacity");
+    KATAL_CHECK(status, "");
+  }
+
   cutensorHandle_t handle_ = nullptr;
   int device_ = 0;
   int compute_capability_ = 0;
+  std::string plan_cache_file_;
   bool tuning_cache_ = true;
 };
 

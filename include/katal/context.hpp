@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string>
 
 #include <katal/assert.hpp>
 #include <katal/options.hpp>
@@ -38,6 +39,16 @@ struct Config {
   /// repeated `make_plan` skips the search. cuTENSOR's own default is 64; a
   /// negative value leaves it, and 0 turns the cache off.
   int32_t plan_cache_capacity = 256;
+
+  /// A file to keep cuTENSOR's plan cache in across runs, so that kernels
+  /// chosen by `PlanOptions::autotune` need tuning only once. Read when the
+  /// Context is constructed if it exists, and written when the Context is
+  /// destroyed, which for the default context means `finalize`. A file from
+  /// another cuTENSOR, CUDA or GPU is ignored and later overwritten; one with
+  /// more entries than `plan_cache_capacity` throws `Errc::CutensorError`.
+  /// Writing is best-effort, since it happens in a destructor. Empty, the
+  /// default, keeps the cache in memory only, and so does a capacity of 0.
+  std::string plan_cache_file;
 
   /// How cached_plan and einsum plan through this context, unless a call
   /// overrides it. Setting a policy here rather than at each call site is what
