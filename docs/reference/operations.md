@@ -10,6 +10,7 @@ without waiting for it.
 | --- | --- |
 | `einsum(eq, alpha, a, b, beta, d)` | `d = alpha * contract(a, b) + beta * d` |
 | `einsum(eq, alpha, a, b, c, beta, e)` | `e = alpha * contract(a, b, c) + beta * e`, in one kernel |
+| `einsum(eq, alpha, inputs, beta, d, path)` | `d = alpha * contract(inputs...) + beta * d`, pairwise along a [path](equations.md#contraction-paths) |
 | `einsum(eq, alpha, a, beta, d)` | `d = alpha * reduce_or_permute(a) + beta * d` |
 | `reduce(eq, op, alpha, a, beta, d)` | the one-operand einsum, combining with `op` instead of a sum |
 | `permute(eq, alpha, a, d)` | `d = alpha * a`, permuted, broadcast or converted |

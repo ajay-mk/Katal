@@ -26,6 +26,7 @@ MSVC). These flags are private and never reach a consumer of `Katal::katal`.
 | `plan_cache_entries` | `4096` | plans Katal keeps by equation and shape; `0` disables the cache, and a full cache evicts the least recently used plan |
 | `plan_cache_capacity` | `256` | entries in cuTENSOR's own kernel-selection cache; `0` disables it and a negative value keeps cuTENSOR's default of 64 |
 | `plan_options` | `{}` | the `PlanOptions` that `einsum`, the other one-shot calls and `cached_plan` use unless a call passes its own |
+| `memory_limit` | `0` | the most workspace bytes any plan from this context may need; a [path plan](equations.md#contraction-paths) slices its intermediates to fit, and no call's `workspace_limit` can raise it; `0` sets no limit |
 
 ## Plan options
 
@@ -35,7 +36,7 @@ MSVC). These flags are private and never reach a consumer of `Katal::katal`.
 | --- | --- | --- |
 | `compute` | unset | accumulation type; unset follows the output, with F16 and BF16 accumulating in F32 |
 | `precision` | `Native` | a tensor-core mode (`Tf32`, `Tf32x3`, `Bf16x9`, `F16x4`, `Int8x8`) for contractions only; see [data types](tensors.md#data-types) |
-| `workspace_limit` | `0` | cap on scratch bytes, including inputs summed ahead of a contraction; `0` takes what `workspace` suggests |
+| `workspace_limit` | `0` | cap on scratch bytes, including inputs summed ahead of a contraction and a path plan's intermediates, which are sliced to fit; `0` takes what `workspace` suggests |
 | `workspace` | `Default` | cuTENSOR's workspace preference: `Min`, `Default` or `Max` |
 | `algo` | `Default` | cuTENSOR's algorithm choice: `Default`, `DefaultPatient`, `Gett`, `Tgett` or `Ttgt` |
 | `kernel_rank` | unset | pick the n-th best kernel by cuTENSOR's model, `0` being its first choice |

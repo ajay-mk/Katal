@@ -54,6 +54,24 @@ struct Config {
   /// misses on every iteration, not just the first.
   std::size_t plan_cache_entries = 4096;
 
+  /// The most workspace, in bytes, that any plan built through this context
+  /// may ask for. 0, the default, sets no limit.
+  ///
+  /// A contraction of three or more operands along a path stores the
+  /// intermediates between its steps in the workspace. To fit the limit, the
+  /// plan slices them: it picks labels to loop over and runs its steps once
+  /// per slice, on the slice alone, adding a summed label's slices into the
+  /// result. That trades memory for recomputing what the steps lacking those
+  /// labels do on each pass; `Plan::passes` says how many passes it takes.
+  /// Every other plan has no intermediates, so for it the limit caps only the
+  /// scratch its kernels may use, as `PlanOptions::workspace_limit` does.
+  ///
+  /// A hard ceiling: it also applies when a call's PlanOptions set a larger
+  /// `workspace_limit` or none, and the smaller of the two wins. Inputs and
+  /// outputs are not counted, since they are the caller's memory. Planning
+  /// throws `Errc::WorkspaceTooSmall` when nothing fits.
+  std::uint64_t memory_limit = 0;
+
   /// When set, the device's default CUDA memory pool keeps up to this many
   /// freed bytes instead of returning them to the driver at every
   /// synchronization. CUDA's default is 0, so a loop that synchronizes each

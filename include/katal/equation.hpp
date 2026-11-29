@@ -5,12 +5,19 @@
 #include <cstddef>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <katal/error.hpp>
 #include <katal/util/index.hpp>
 
 namespace katal {
+
+/// One pairwise contraction of a contraction path, in opt_einsum's format:
+/// two positions in the current operand list. Both are removed and their
+/// result is appended, so `{{0, 1}, {0, 1}}` on three operands contracts the
+/// first two, then the third with that intermediate.
+using PathPair = std::pair<std::size_t, std::size_t>;
 
 /// The kernel an equation lowers to.
 enum class Lowering {

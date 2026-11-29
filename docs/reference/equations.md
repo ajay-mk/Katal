@@ -37,6 +37,7 @@ inferred differently from what is written.
 
 | Operands | Pattern                                   | Classification |
 |----------|-------------------------------------------|----------------|
+| two or more, with a path | pairwise contractions in a given order | [path](#contraction-paths) |
 | three    | labels shared by two or three inputs      | three-operand contraction |
 | two      | contracted, batch and free labels         | contraction   |
 | one      | result drops labels                       | reduction     |
@@ -89,5 +90,50 @@ contractions: a pattern or type the trinary kernel does not support is
 `UnsupportedPattern` when the plan is built, as is an equation that sums
 or repeats more than `katal::max_rank` labels across the three inputs.
 
-Four or more operands are `UnsupportedPattern`, since they would need a
-contraction path.
+Four or more operands need a [contraction path](#contraction-paths); without
+one they are `UnsupportedPattern`.
+
+## Contraction paths
+
+The path form of `make_plan`, `cached_plan` and `einsum` takes any number of
+inputs and contracts them two at a time, in an order you give:
+
+```cpp
+// d[i][j][a][b] = sum_klcd t[i][j][c][d] * v[k][l][c][d] * t1[k][a] * t1[l][b]
+const std::array<katal::ConstTensorRef, 4> in{t2, v, t1, t1};
+const std::vector<katal::PathPair> path{{0, 1}, {1, 2}, {0, 1}};
+katal::einsum("ijcd,klcd,ka,lb->ijab", 1.0, in, 0.0, d, path);
+```
+
+- The path is in opt_einsum's format: each pair names two positions in the
+  current list of operands, both are removed, and their result is appended.
+  Here `"ijcd,klcd->ijkl"` comes first, then `"lb,ijkl->bijk"` and
+  `"ka,bijk->ijab"`. An empty path contracts left to right. Katal does not
+  search for a path; SeQuant and opt_einsum both produce one.
+- Each step is a two-operand plan, so everything above about two operands
+  applies to it, and a bad step is refused naming the step.
+- An intermediate keeps the labels a later step or the result still needs and
+  sums the rest. Intermediates live in the plan's workspace, in the output's
+  type, and two that are never needed at once share bytes, so the workspace
+  must be aligned to 256 bytes.
+- Three inputs given this way run as two steps, not as the trinary kernel.
+- The plan's `execute` takes the input pointers as a span; the two- and
+  three-operand forms of `execute` also work when the counts match.
+
+### Slicing to fit a memory limit
+
+When `Config::memory_limit` or `PlanOptions::workspace_limit` is set and the
+intermediates do not fit it, the plan slices them. It picks up to four labels
+and runs its steps once per slice of their values, on that slice alone. A
+slice along a label the result keeps writes its own block of `d`; a slice
+along a summed label adds into `d`, so only the first pass applies `beta`.
+
+- Slicing costs recomputation: a step that lacks a sliced label repeats all of
+  its work on each pass along it. The labels are chosen greedily, each time
+  taking the one that lowers the peak for the fewest total multiply-adds.
+- `Plan::passes()` says how many passes a plan takes, and the
+  [diagnostics](diagnostics.md) log it as `passes=`. `workspace_size()` stays
+  at or under the limit, the steps' own kernel scratch included.
+- A limit no slicing fits is `WorkspaceTooSmall` when the plan is built.
+- Only the intermediates are sliced. Inputs and the output are your memory and
+  are not counted.

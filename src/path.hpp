@@ -4,15 +4,16 @@
 // Lowers an einsum over three or more operands to a chain of two-operand
 // contractions along a given order, and lays out the intermediates they pass
 // between them. Host-only bookkeeping: nothing here plans a kernel or touches a
-// device, so the result can be checked without a GPU. A composite plan built
-// on it, and slicing to keep the intermediates under a memory limit, come
-// later.
+// device, so the result can be checked without a GPU. slice_path picks labels
+// to loop over so that the intermediates fit a memory limit; the plan in
+// plan.cpp runs the steps once per slice.
 
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <span>
 #include <string>
 #include <utility>
@@ -25,11 +26,7 @@
 
 namespace katal::detail {
 
-/// One pairwise contraction in opt_einsum's path format: two positions in the
-/// current operand list. Both are removed and their result is appended, so
-/// `{{0, 1}, {0, 1}}` on three operands contracts the first two, then the
-/// third with that intermediate.
-using PathPair = std::pair<std::size_t, std::size_t>;
+using katal::PathPair;
 
 /// One binary contraction of a lowered path.
 struct PathStep {
@@ -94,42 +91,22 @@ inline std::uint64_t path_bytes(const util::Index& labels,
   return n;
 }
 
-/// Lowers `equation` along `path` into binary steps over intermediates whose
-/// elements are `type`.
-///
-/// An intermediate keeps every label of its two inputs that a later operand
-/// or the result still needs, in the order they first appear in its inputs;
-/// every other label is summed in the step that produces it. Intermediates
-/// are placed first-fit by lifetime: one is live from the step that writes it
-/// through the step that reads it, and two whose lifetimes overlap never share
-/// bytes.
-///
-/// `extents` holds one entry per operand, in the order the equation writes
-/// them. Throws `Errc::RankMismatch` or `Errc::ExtentMismatch` for extents
-/// that do not fit the equation, `Errc::UnsupportedPattern` for fewer than two
-/// operands or a path that is not `n - 1` pairs of distinct, in-range
-/// positions, and whatever classifying a step throws, naming that step.
-inline Path lower_path(const Equation& equation,
-                       std::span<const std::span<const std::int64_t>> extents,
-                       std::span<const PathPair> path, Dtype type) {
+/// One extent per label, indexed by the label's byte, agreed by every operand
+/// that carries it; 0 for a label no operand has.
+using LabelExtents = std::array<std::int64_t, 256>;
+
+/// Checks `extents` against `equation`'s operands and gathers them per label.
+/// Throws as lower_path does.
+inline LabelExtents label_extents(
+    const Equation& equation,
+    std::span<const std::span<const std::int64_t>> extents) {
   const std::string_view text = equation.text();
   const std::size_t n = equation.n_operands();
-
-  if (n < 2)
-    throw Error(Errc::UnsupportedPattern, text,
-                "a contraction path needs at least two operands");
   if (extents.size() != n)
     throw Error(Errc::RankMismatch, text,
                 "the equation has " + std::to_string(n) + " operands but " +
                     std::to_string(extents.size()) + " extents were given");
-  if (path.size() != n - 1)
-    throw Error(Errc::UnsupportedPattern, text,
-                "a path over " + std::to_string(n) + " operands has " +
-                    std::to_string(n - 1) + " steps, not " +
-                    std::to_string(path.size()));
-
-  // One extent per label, agreed by every operand that carries it.
-  std::array<std::int64_t, 256> extent{};
+  LabelExtents extent{};
   for (std::size_t i = 0; i < n; ++i) {
     const util::Index& labels = equation.operand(i);
     if (extents[i].size() != labels.rank())
@@ -151,6 +128,24 @@ inline Path lower_path(const Equation& equation,
       known = e;
     }
   }
+  return extent;
+}
+
+/// lower_path over extents already gathered per label, which is how slicing
+/// re-lowers a path at smaller extents.
+inline Path lower_path_at(const Equation& equation, const LabelExtents& extent,
+                          std::span<const PathPair> path, Dtype type) {
+  const std::string_view text = equation.text();
+  const std::size_t n = equation.n_operands();
+
+  if (n < 2)
+    throw Error(Errc::UnsupportedPattern, text,
+                "a contraction path needs at least two operands");
+  if (path.size() != n - 1)
+    throw Error(Errc::UnsupportedPattern, text,
+                "a path over " + std::to_string(n) + " operands has " +
+                    std::to_string(n - 1) + " steps, not " +
+                    std::to_string(path.size()));
 
   // The operands still waiting, as ids, and each id's labels.
   std::vector<std::size_t> pending(n);
@@ -255,6 +250,192 @@ inline Path lower_path(const Equation& equation,
                   "the intermediates are too large to address");
     step.offset = offset;
     out.workspace = std::max(out.workspace, offset + step.bytes);
+  }
+  return out;
+}
+
+/// Lowers `equation` along `path` into binary steps over intermediates whose
+/// elements are `type`.
+///
+/// An intermediate keeps every label of its two inputs that a later operand
+/// or the result still needs, in the order they first appear in its inputs;
+/// every other label is summed in the step that produces it. Intermediates
+/// are placed first-fit by lifetime: one is live from the step that writes it
+/// through the step that reads it, and two whose lifetimes overlap never share
+/// bytes.
+///
+/// `extents` holds one entry per operand, in the order the equation writes
+/// them. Throws `Errc::RankMismatch` or `Errc::ExtentMismatch` for extents
+/// that do not fit the equation, `Errc::UnsupportedPattern` for fewer than two
+/// operands or a path that is not `n - 1` pairs of distinct, in-range
+/// positions, and whatever classifying a step throws, naming that step.
+inline Path lower_path(const Equation& equation,
+                       std::span<const std::span<const std::int64_t>> extents,
+                       std::span<const PathPair> path, Dtype type) {
+  if (equation.n_operands() < 2)
+    throw Error(Errc::UnsupportedPattern, equation.text(),
+                "a contraction path needs at least two operands");
+  return lower_path_at(equation, label_extents(equation, extents), path, type);
+}
+
+/// One label a sliced path loops over. Each pass covers `chunk` consecutive
+/// values of it, except the last, which covers what is left.
+struct Slice {
+  util::Label label = 0;
+  /// The label's full extent.
+  std::int64_t extent = 0;
+  /// Values per pass, at most `extent`.
+  std::int64_t chunk = 0;
+  /// Passes along this label: `extent / chunk`, rounded up.
+  std::int64_t count = 0;
+  /// Values in the last pass: `chunk` unless the extent does not divide.
+  std::int64_t remainder() const noexcept {
+    return extent - (count - 1) * chunk;
+  }
+};
+
+/// A path with some labels sliced so that its intermediates fit a limit.
+struct SlicedPath {
+  /// The sliced labels; empty when the path fits as it is.
+  std::vector<Slice> slices;
+  /// The path lowered at each sliced label's chunk, so its workspace is the
+  /// peak of any pass.
+  Path path;
+  /// Times the chain of steps runs: the product of every slice's count.
+  std::uint64_t passes = 1;
+  /// Multiply-adds over every pass. A step that lacks a sliced label repeats
+  /// its whole work on each pass along it, which is what slicing costs.
+  double multiply_adds = 0;
+};
+
+/// The most labels slice_path slices at once. Each step plans one kernel per
+/// combination of full and short chunks among its sliced labels, so this
+/// bounds a step at 16 kernels.
+inline constexpr std::size_t max_sliced_labels = 4;
+
+/// Multiply-adds of `path`, lowered at full extents, when the labels in
+/// `count` with a count above one are each split into that many passes.
+inline double sliced_multiply_adds(const Equation& equation, const Path& path,
+                                   const LabelExtents& count) {
+  const std::size_t n = equation.n_operands();
+  const auto labels_of = [&](std::size_t id) -> const util::Index& {
+    return id < n ? equation.operand(id) : path.steps[id - n].labels;
+  };
+  double total = 0;
+  for (const PathStep& step : path.steps) {
+    std::array<bool, 256> in_step{};
+    for (const std::size_t id : {step.a, step.b})
+      for (const util::Label l : labels_of(id))
+        in_step[static_cast<unsigned char>(l)] = true;
+    double repeats = 1;
+    for (std::size_t c = 0; c < count.size(); ++c)
+      if (count[c] > 1 && !in_step[c]) repeats *= static_cast<double>(count[c]);
+    total += step.multiply_adds * repeats;
+  }
+  return total;
+}
+
+/// Chooses labels to slice so that the intermediates of `equation` along
+/// `path` need at most `limit` bytes, recomputing as little as it can.
+///
+/// Greedy: starting unsliced, each round doubles the passes along one label
+/// (a label an intermediate carries, and at most `max_sliced_labels` of them),
+/// taking the change that lowers the peak for the fewest total multiply-adds.
+/// When no single change lowers the peak, as when two intermediates that never
+/// coexist both reach it, it takes the cheapest change that shrinks the
+/// intermediates' total instead. Slicing a label the result keeps costs
+/// nothing for the steps that carry it; slicing a summed label also costs
+/// nothing there, but each pass then adds into the result.
+///
+/// Throws `Errc::WorkspaceTooSmall` if no slicing fits, and whatever
+/// lower_path throws.
+inline SlicedPath slice_path(
+    const Equation& equation,
+    std::span<const std::span<const std::int64_t>> extents,
+    std::span<const PathPair> path, Dtype type, std::uint64_t limit) {
+  const LabelExtents full = label_extents(equation, extents);
+  const Path unsliced = lower_path_at(equation, full, path, type);
+
+  SlicedPath out;
+  out.path = unsliced;
+  out.multiply_adds = unsliced.multiply_adds;
+  if (unsliced.workspace <= limit) return out;
+
+  // Labels worth slicing: only an intermediate's labels change its size.
+  std::array<bool, 256> candidate{};
+  for (std::size_t k = 0; k + 1 < unsliced.steps.size(); ++k)
+    for (const util::Label l : unsliced.steps[k].labels)
+      candidate[static_cast<unsigned char>(l)] = true;
+
+  const auto total_bytes = [](const Path& p) {
+    double bytes = 0;
+    for (const PathStep& step : p.steps)
+      bytes += static_cast<double>(step.bytes);
+    return bytes;
+  };
+
+  LabelExtents chunk = full;
+  LabelExtents count{};
+  for (std::size_t c = 0; c < count.size(); ++c) count[c] = 1;
+  std::size_t sliced = 0;
+  Path current = unsliced;
+
+  while (current.workspace > limit) {
+    struct Move {
+      std::size_t label = 0;
+      std::int64_t chunk = 0, count = 0;
+      Path path;
+      double cost = 0;
+    };
+    std::optional<Move> peak_move, shrink_move;
+    for (std::size_t c = 0; c < candidate.size(); ++c) {
+      if (!candidate[c] || chunk[c] == 1) continue;
+      if (count[c] == 1 && sliced == max_sliced_labels) continue;
+      const std::int64_t e = full[c];
+      const std::int64_t passes = std::min(e, 2 * count[c]);
+      const std::int64_t size = (e + passes - 1) / passes;
+      LabelExtents trial_chunk = chunk;
+      LabelExtents trial_count = count;
+      trial_chunk[c] = size;
+      trial_count[c] = (e + size - 1) / size;
+      Move move{c, size, trial_count[c],
+                lower_path_at(equation, trial_chunk, path, type), 0};
+      move.cost = sliced_multiply_adds(equation, unsliced, trial_count);
+      const auto better = [&](const std::optional<Move>& best) {
+        return !best || move.cost < best->cost ||
+               (move.cost == best->cost &&
+                move.path.workspace < best->path.workspace);
+      };
+      if (move.path.workspace < current.workspace) {
+        if (better(peak_move)) peak_move = std::move(move);
+      } else if (total_bytes(move.path) < total_bytes(current)) {
+        if (better(shrink_move)) shrink_move = std::move(move);
+      }
+    }
+    std::optional<Move>& taken = peak_move ? peak_move : shrink_move;
+    if (!taken)
+      throw Error(Errc::WorkspaceTooSmall, equation.text(),
+                  "the intermediates need " +
+                      std::to_string(current.workspace) +
+                      " bytes even sliced along " + std::to_string(sliced) +
+                      " label(s), but the limit is " + std::to_string(limit));
+    if (count[taken->label] == 1) ++sliced;
+    chunk[taken->label] = taken->chunk;
+    count[taken->label] = taken->count;
+    current = std::move(taken->path);
+  }
+
+  out.path = std::move(current);
+  out.multiply_adds = sliced_multiply_adds(equation, unsliced, count);
+  for (std::size_t c = 0; c < count.size(); ++c) {
+    if (count[c] == 1) continue;
+    out.slices.push_back(
+        {static_cast<util::Label>(c), full[c], chunk[c], count[c]});
+    const auto passes = static_cast<std::uint64_t>(count[c]);
+    if (out.passes > std::numeric_limits<std::uint64_t>::max() / passes)
+      throw Error(Errc::WorkspaceTooSmall, equation.text(),
+                  "fitting the intermediates would take too many passes");
+    out.passes *= passes;
   }
   return out;
 }
